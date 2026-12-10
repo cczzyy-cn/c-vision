@@ -10,7 +10,7 @@ Python 版 cvision** 截屏/OCR/输入 → 写入 Harness 附件服务（`ctx.at
 
 同一个包还带一个**浏览器半边**：输入框工具栏的「截图」按钮（人工一键抓屏，或把剪贴板里的图片作为附件）。
 
-**版本**：`0.2.37` · **平台**：Windows（完整，实测）/ macOS（Phase 1，未真机验证）/ Linux（Phase 2 占位）·
+**版本**：`0.2.38` · **平台**：Windows（完整，实测）/ macOS（Phase 1，未真机验证）/ Linux（Phase 2 占位）·
 **许可**：BSD-3-Clause · 变更历史见 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 目录
@@ -215,9 +215,11 @@ GET /cvision/model-capability?provider=<id>&model=<id>
   宁可报错，绝不静默点到压在上面的窗口上。
 - **本地/低算力模型先把图压小再喂（v0.2.37）**：视觉 token 随像素数近似线性下降，是本地侧最大的一笔延迟
   削减（2560×1440 ≈ 1160 tok vs 1280×720 ≈ 290 tok）。三个旋钮：① `region`/`window` 只抓相关部分；
-  ② 部署环境设 `CVISION_IMAGE_MAX_SIDE=1280` 统一压上限；③ 照片/通用画面用 `format='JPEG'`（编码比 PNG
-  快 9 倍），文字密集 UI 保持 PNG 但先降分辨率。**本栈禁用 WEBP**（实测编码 250ms，比 PNG 还慢）；全屏
-  OCR 也不是「快通道」（实测 770ms），要文字用 `ocr`/`see(text=true)` 配 `region`。
+  ② 部署环境设 `CVISION_IMAGE_MAX_SIDE=1280` 统一压上限——**但只适合「看布局」，不适合「读字」**：实测全屏
+  OCR 词数原尺寸 951 → 降到 1280 只剩 322（PNG）/ 387（JPEG80），损失来自降采样（字缩得比 OCR 可靠下限
+  还小），与格式无关；文字密集 UI 要读字就用 `region` 在**原分辨率**下抓局部。③ 照片/通用画面用
+  `format='JPEG'`（编码比 PNG 快 9 倍，词数相当但字符级误读变多，文字 UI 保持 PNG）。
+  **本栈禁用 WEBP**（实测编码 250ms，比 PNG 还慢）；全屏 OCR 也不是「快通道」（实测 770ms）。
 - ✅ **纯图标/没识别出文字的地方，用 `click_at(rx, ry)`（v0.2.26 起）**：你看到的截图是被 DSH **缩过**
   的（按图片 token 规则，1920×1080 的整屏截图到你眼里只剩 1708×961），所以**按图片像素估坐标一定会偏**
   ——照着自己看到的画面数像素直接用，右下角会差 200 多像素。但**比例**在缩放前后不变：`click_at(0.64, 0.46)`
@@ -324,7 +326,8 @@ focus_window("Google Chrome") → press_key("ctrl+l") → type_text("https://…
   CLI 回退路径读的是同一个变量，口径一致（v0.2.37 起）。
 - `CVISION_JPEG_QUALITY`：有损格式（JPEG/WEBP）的编码质量，默认 `80`。
 - `CVISION_IMAGE_MAX_SIDE`：附件单边上限，默认 `8192`（Harness 附件限制本身）。本地模型算力有限时设
-  `1280`/`1600`：视觉 token 随像素数近似线性下降，是本地档最大的一笔延迟削减（见「给 AI 智能体的使用提示」）。
+  `1280`/`1600`：视觉 token 随像素数近似线性下降，是本地档最大的一笔延迟削减——**但只适合看布局，读字请用
+  `region` 原分辨率抓局部**（见「给 AI 智能体的使用提示」）。
 
 > 插件 spawn 的所有 Python 都强制 `PYTHONUTF8=1` + `PYTHONIOENCODING=utf-8`（否则中文窗口标题在 Windows
 > 下会乱码，v0.2.2 修）。
