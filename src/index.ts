@@ -353,8 +353,44 @@ export function describeRuntimeProblem(status: Row | null, probeError: string | 
   return lines.join('\n')
 }
 
+/**
+ * 体检动作本身：spawn `cli_capture --status` 并给出结论（`status` 为 null 表示探针跑不起来）。
+ *
+ * v0.2.36：做成可替换的（`probeRuntime`/`ensureRuntime` 的可选参数），并发竞态才可能在不
+ * 真 spawn Python 的情况下被测到——此前「在途」状态没有任何观察/拦截手段。
+ */
+type RuntimeProbeRunner = (signal: AbortSignal) => Promise<{ status: Row | null; error: string | null }>
+
+const defaultRuntimeProbeRunner: RuntimeProbeRunner = async (signal) => {
+  assertCvisionPresent()
+  const { stdout } = await execFileAsync(PYTHON, ['-m', 'cvision.cli_capture', '--status'], {
+    cwd: PY_CWD,
+    env: PY_ENV,
+    maxBuffer: 4 * 1024 * 1024,
+    signal,
+  })
+  return { status: JSON.parse(stdout) as Row, error: null }
+}
+
+/**
+ * 在途体检 promise。
+ *
+ * v0.2.36 并发修复：旧释现在 await 探针**之前**就置 `runtimeProbed = true`，并发的第二个
+ * 调用方（snip/剪贴板路由与工具调用可能同时触发）会命中 `shouldProbeRuntime` 的
+ * 「已探过且未失败」分支 → 跳过探测 → 读到 `runtimeStatus = null` → 抛出假的
+ * 「无法运行 Python…未知错误」。现在在途探针被共享，并发调用方等同一个结论。
+ */
+let runtimeProbeInFlight: Promise<void> | null = null
+
 /** 跑一次体检（成功只跑一次；失败按 shouldProbeRuntime 的节奏重试），失败不抛错——把结论交给 describeRuntimeProblem。 */
-async function probeRuntime(exec: { signal: AbortSignal }): Promise<void> {
+async function probeRuntime(
+  exec: { signal: AbortSignal },
+  runner: RuntimeProbeRunner = defaultRuntimeProbeRunner,
+): Promise<void> {
+  if (runtimeProbeInFlight) {
+    await runtimeProbeInFlight
+    return
+  }
   const now = Date.now()
   const due = shouldProbeRuntime({
     everProbed: runtimeProbed,
@@ -365,27 +401,32 @@ async function probeRuntime(exec: { signal: AbortSignal }): Promise<void> {
   if (!due) return
   runtimeProbed = true
   runtimeProbedAt = now
+  const inFlight = (async (): Promise<void> => {
+    try {
+      const result = await runner(exec.signal)
+      runtimeStatus = result.status
+      runtimeProbeError = result.error
+      runtimeProbeFailed = result.status === null
+    } catch (error) {
+      runtimeProbeError = errorMessage(error)
+      runtimeStatus = null
+      runtimeProbeFailed = true
+    }
+  })()
+  runtimeProbeInFlight = inFlight
   try {
-    assertCvisionPresent()
-    const { stdout } = await execFileAsync(PYTHON, ['-m', 'cvision.cli_capture', '--status'], {
-      cwd: PY_CWD,
-      env: PY_ENV,
-      maxBuffer: 4 * 1024 * 1024,
-      signal: exec.signal,
-    })
-    runtimeStatus = JSON.parse(stdout) as Row
-    runtimeProbeError = null
-    runtimeProbeFailed = false
-  } catch (error) {
-    runtimeProbeError = errorMessage(error)
-    runtimeStatus = null
-    runtimeProbeFailed = true
+    await inFlight
+  } finally {
+    if (runtimeProbeInFlight === inFlight) runtimeProbeInFlight = null
   }
 }
 
 /** 首次调用前的体检门：环境有问题就抛出可操作错误，而不是让 Python 抛裸异常。 */
-export async function ensureRuntime(exec: { signal: AbortSignal }): Promise<void> {
-  await probeRuntime(exec)
+export async function ensureRuntime(
+  exec: { signal: AbortSignal },
+  runner: RuntimeProbeRunner = defaultRuntimeProbeRunner,
+): Promise<void> {
+  await probeRuntime(exec, runner)
   const problem = describeRuntimeProblem(runtimeStatus, runtimeProbeError)
   if (problem !== null) throw new Error(problem)
 }
@@ -597,21 +638,39 @@ interface Pending {
   req: Json
   resolve: (v: Json) => void
   reject: (e: Error) => void
-  timer: NodeJS.Timeout
+  /** v0.2.36：超时计时器由 `drain()` 在「发送」那一刻设置（不再是「入队」时）——排队等待不吃预算。 */
+  timer: NodeJS.Timeout | null
 }
 
-class CvisionServer {
+/** `CvisionServer` 依赖注入的 spawn（测试注入假 child，见 tests/vision.host.test.mjs）。 */
+type ServerSpawn = typeof spawn
+
+/**
+ * fatal 后允许重启的冷却（毫秒，指数退避：2s → 4s → 8s …，封顶 SERVER_DOWN_MAX_MS）。
+ *
+ * v0.2.36：`down` 此前是**单向闩**——一次超时/崩溃后永不复原，之后所有请求立即 reject、
+ * server 永不重启：每个 `see` 退化成 CLI 冷启动，页面每秒的剪贴板轮询变成每秒冷启动一个
+ * Python。现在冷却期满后的下一次请求会重建 server；只有 `dispose()`（插件卸载）是永久闩。
+ */
+export const SERVER_RESTART_BACKOFF_MS = 2000
+export const SERVER_DOWN_MAX_MS = 30000
+
+export class CvisionServer {
   private child: ChildProcessWithoutNullStreams | null = null
   private buffer = ''
   private queue: Pending[] = []
   private busy = false
   private down = false
+  /** `down` 期间允许重启的最早时刻（见 SERVER_RESTART_BACKOFF_MS）。 */
+  private downUntil = 0
+  /** 连续 fatal 次数（退避指数用）；一次成功应答即清零。 */
+  private fatalCount = 0
 
-  constructor(private defaultTimeoutMs: number) {}
+  constructor(private defaultTimeoutMs: number, private spawnFn: ServerSpawn = spawn) {}
 
   private ensure(): void {
     if (this.child) return
-    const child = spawn(PYTHON, ['-m', 'cvision.cli_server'], {
+    const child = this.spawnFn(PYTHON, ['-m', 'cvision.cli_server'], {
       cwd: PY_CWD,
       env: PY_ENV,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -624,8 +683,14 @@ class CvisionServer {
       this.drainLines()
     })
     child.stderr.on('data', () => {})
-    child.on('exit', () => this.fatal(new Error('cvision server exited')))
-    child.on('error', (e) => this.fatal(new Error(`cvision server spawn failed: ${String(e)}`)))
+    // v0.2.36：只有「它还是当前 child」才算自发崩溃——fatal() 自己也会 kill，
+    // 那次 exit 再来一遍会把退避计数翻倍、把冷却时间越推越远。
+    child.on('exit', () => {
+      if (this.child === child) this.fatal(new Error('cvision server exited'))
+    })
+    child.on('error', (e) => {
+      if (this.child === child) this.fatal(new Error(`cvision server spawn failed: ${String(e)}`))
+    })
   }
 
   private drainLines(): void {
@@ -647,11 +712,13 @@ class CvisionServer {
     }
     const next = this.queue.shift()
     if (!next) return
-    clearTimeout(next.timer)
+    if (next.timer) clearTimeout(next.timer)
     this.busy = false
     if (resp.ok === false) {
       next.reject(new Error(String(resp.error ?? 'cvision server error')))
     } else {
+      // v0.2.36：成功应答说明 server 是健康的，清零退避计数。
+      this.fatalCount = 0
       next.resolve(resp)
     }
     this.drain()
@@ -661,18 +728,26 @@ class CvisionServer {
     if (this.busy || this.queue.length === 0) return
     if (!this.child) return
     this.busy = true
-    this.child.stdin.write(JSON.stringify(this.queue[0].req) + '\n')
+    const pending = this.queue[0]
+    // v0.2.36：超时从「发送」这一刻起算。旧实现在入队时就起表：server 单请求串行，
+    // 排队中的请求计时已经在走，一次合法的长等待就能把**健康**的 server 误杀成 fatal。
+    pending.timer = setTimeout(() => {
+      // 超时视为 server 不可用：整体回收并回退 CLI，避免后续响应错位。
+      this.fatal(new Error('cvision server timed out'))
+      pending.reject(new Error('cvision server timed out'))
+    }, this.defaultTimeoutMs)
+    this.child.stdin.write(JSON.stringify(pending.req) + '\n')
   }
 
   request(req: Json, exec?: { signal: AbortSignal }): Promise<Json> {
+    // v0.2.36：给冷却期一个复活的机会——退避到期后允许重新拉起 server（dispose 除外）。
+    if (this.down && Date.now() >= this.downUntil) {
+      this.down = false
+      this.fatalCount = 0
+    }
     if (this.down) return Promise.reject(new Error('cvision server is down'))
     this.ensure()
     return new Promise<Json>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        // 超时视为 server 不可用：整体回收并回退 CLI，避免后续响应错位。
-        this.fatal(new Error('cvision server timed out'))
-        reject(new Error('cvision server timed out'))
-      }, this.defaultTimeoutMs)
       const abort = () => reject(new Error('aborted'))
       exec?.signal?.addEventListener('abort', abort, { once: true })
       this.queue.push({
@@ -685,16 +760,20 @@ class CvisionServer {
           exec?.signal?.removeEventListener('abort', abort)
           reject(e)
         },
-        timer,
+        timer: null,
       })
       this.drain()
     })
   }
 
   private fatal(err: Error): void {
+    // v0.2.36：指数退避的冷却（2s 起，封顶 30s），到期后 request() 会重建 server；
+    // 旧实现是永久 down——一次事故让整个会话退化到 CLI 冷启动。
+    this.fatalCount += 1
     this.down = true
+    this.downUntil = Date.now() + Math.min(SERVER_RESTART_BACKOFF_MS * 2 ** (this.fatalCount - 1), SERVER_DOWN_MAX_MS)
     for (const p of this.queue) {
-      clearTimeout(p.timer)
+      if (p.timer) clearTimeout(p.timer)
       p.reject(err)
     }
     this.queue = []
@@ -719,8 +798,29 @@ class CvisionServer {
       /* ignore */
     }
     this.child = null
+    // 卸载是永久闩：downUntil 置无穷大，revive 分支永不放行。
     this.down = true
+    this.downUntil = Number.POSITIVE_INFINITY
   }
+}
+
+/**
+ * `wait_*` 工具 timeout 参数的上限（毫秒）。
+ *
+ * wait_changed/wait_stable 的 op 会在 Python 侧阻塞轮询，而常驻 server 的单请求预算是
+ * 45s（`new CvisionServer(45000)`）：调用方传超过它的 timeout 时，宿主计时器必然先响 →
+ * fatal 回收 server，「白等一场还降级到 CLI」。所以 server 路径一律夹到 40s（留 5s 余量
+ * 给响应回写与调度）。CLI 回退路径**不夹**——那是独立的新进程，预算由工具自身的
+ * timeoutMs（60s）决定。
+ */
+export const WAIT_TIMEOUT_CEILING_MS = 40000
+
+/** 纯函数：把 wait_* 的 timeout 夹进 server 通道预算（导出供单测钉住）。 */
+export function clampWaitTimeout(timeout: unknown): number | undefined {
+  if (timeout === undefined || timeout === null) return undefined
+  const n = Number(timeout)
+  if (!Number.isFinite(n) || n <= 0) return undefined
+  return Math.min(n, WAIT_TIMEOUT_CEILING_MS)
 }
 
 /**
@@ -1044,8 +1144,9 @@ export const clipboardProbe: {
 }
 
 export function apply(ctx: Context): void {
-  // 45s：`wait_changed` 会在 Python 侧阻塞轮询（默认 10s、上限由调用方的 timeout 决定），
-  // 这个上限必须**大于**它，否则常驻 server 会被自己的超时回收，白等一场还回退到 CLI。
+  // 45s：`wait_changed`/`wait_stable` 会在 Python 侧阻塞轮询。调用方传来的 timeout 已被
+  // `clampWaitTimeout` 夹到 40s（WAIT_TIMEOUT_CEILING_MS），恒小于这个预算——否则常驻
+  // server 会被自己的超时回收，白等一场还回退到 CLI。
   const server = new CvisionServer(45000)
   // 剪贴板状态轮询优先复用这个常驻进程（每秒一次，冷启动一个解释器太贵）。
   activeServer = server
@@ -1402,7 +1503,8 @@ export function apply(ctx: Context): void {
 
   /**
    * 轮询直到画面变化（供 `wait_until_changed`）。server 优先，失败回退一次性 CLI。
-   * server 侧这个 op 会阻塞等待，所以上面 `new CvisionServer(45000)` 的超时必须更大。
+   * server 侧这个 op 会阻塞等待，所以 timeout 必须先夹进 server 通道的预算
+   * （见 WAIT_TIMEOUT_CEILING_MS），否则宿主计时器会误杀健康的 server。
    */
   async function waitChangedJson(
     args: Json,
@@ -1410,7 +1512,11 @@ export function apply(ctx: Context): void {
   ): Promise<{ dataUrl: string; meta: Row; handle: number | null; frame: SeeFrame | null }> {
     await ensureRuntime(exec)
     try {
-      const resp = await server.request({ op: 'wait_changed', ...args }, exec)
+      const serverArgs: Json = { ...args }
+      const clamped = clampWaitTimeout(serverArgs.timeout)
+      if (clamped === undefined) delete serverArgs.timeout
+      else serverArgs.timeout = clamped
+      const resp = await server.request({ op: 'wait_changed', ...serverArgs }, exec)
       return {
         dataUrl: String(resp.data_url ?? ''),
         meta: waitChangedMeta(resp),
@@ -1437,7 +1543,8 @@ export function apply(ctx: Context): void {
   /**
    * 轮询直到画面**连续若干次不再变化**（供 `wait_until_stable`）。server 优先，失败回退一次性 CLI。
    *
-   * server 侧这个 op 同样会阻塞等待，所以 `new CvisionServer(45000)` 的超时必须更大。
+   * server 侧这个 op 同样会阻塞等待，timeout 的夹取规则同 waitChangedJson
+   * （见 WAIT_TIMEOUT_CEILING_MS）。
    */
   async function waitStableJson(
     args: Json,
@@ -1445,7 +1552,11 @@ export function apply(ctx: Context): void {
   ): Promise<{ dataUrl: string; meta: Row; handle: number | null; frame: SeeFrame | null }> {
     await ensureRuntime(exec)
     try {
-      const resp = await server.request({ op: 'wait_stable', ...args }, exec)
+      const serverArgs: Json = { ...args }
+      const clamped = clampWaitTimeout(serverArgs.timeout)
+      if (clamped === undefined) delete serverArgs.timeout
+      else serverArgs.timeout = clamped
+      const resp = await server.request({ op: 'wait_stable', ...serverArgs }, exec)
       return {
         dataUrl: String(resp.data_url ?? ''),
         meta: stableMeta(resp),
@@ -1637,7 +1748,7 @@ export function apply(ctx: Context): void {
         maximize: { type: 'boolean', description: '是否先最大化目标窗口（抓后还原）' },
         region: { type: 'string', description: '只监视这一块 x,y,w,h（强烈建议：既省算力又能避开闪烁区域）' },
         interval: { type: 'number', description: '采样间隔毫秒，默认 500' },
-        timeout: { type: 'number', description: '总超时毫秒，默认 10000（到这里即使没变也返回当前画面）' },
+        timeout: { type: 'number', description: '总超时毫秒，默认 10000（到这里即使没变也返回当前画面）；超过 40000 会被夹到 40000（常驻通道单请求预算）' },
         threshold: { type: 'number', description: '变化像素占比阈值，默认 0.01（1%）；调低更灵敏但更容易被闪烁误触发' },
         format: { type: 'string', description: 'PNG/JPEG/WEBP，默认 PNG' },
       },
@@ -1720,7 +1831,7 @@ export function apply(ctx: Context): void {
         region: { type: 'string', description: '只监视这一块 x,y,w,h（**强烈建议**：只盯结果区才能忽略别处闪烁）' },
         interval: { type: 'number', description: '采样间隔毫秒，默认 300（比 wait_until_changed 更密，免得漏掉中间的变化）' },
         stable_samples: { type: 'integer', description: '连续多少次「没变」才算稳定，默认 3（约 0.9 秒安静期）' },
-        timeout: { type: 'number', description: '总超时毫秒，默认 15000；到这里仍不稳定就返回 stable=false 与当前画面' },
+        timeout: { type: 'number', description: '总超时毫秒，默认 15000；到这里仍不稳定就返回 stable=false 与当前画面；超过 40000 会被夹到 40000（常驻通道单请求预算）' },
         threshold: { type: 'number', description: '变化像素占比阈值，默认 0.01（1%）' },
         format: { type: 'string', description: 'PNG/JPEG/WEBP，默认 PNG' },
       },

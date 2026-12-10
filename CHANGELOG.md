@@ -10,6 +10,63 @@
 > - `v0.1.0` ~ `v0.1.9` 的说明只在 [GitHub Releases](https://github.com/cczzyy-cn/c-vision/releases) 里
 >   （那时还没有本文件）。
 
+## v0.2.36
+
+**复审代码后修掉四项高危缺陷：都属「静默失败 / 一次事故 → 永久降级」类，每项都补了契约测试钉住（含变异自证）。**
+
+### 1. 常驻 server 遇「合法 JSON 但非对象」的请求行会崩掉整个进程
+
+- **现象**：stdin 收到 `123` / `null` / `"x"` / `[1]` 任一行，`cli_server` 直接以 `AttributeError`
+  退出（`req.get("op")` 在 try 之外，已实测复现）——违反模块头「遇到错误返回 ok:false 并继续服务」
+  的自我契约。宿主侧表现为 server 意外退出、所有在途请求被 fatal 回收。
+- **修法**：解析结果非 dict 时统一回 `{"ok":false,"error":"bad request: expected an object, got …"}`
+  并继续服务。
+- **验证**：`tests/test_cli_server.py` 新增真 spawn 用例：四行非对象各回一行错误，后续 ping 仍被应答，
+  进程退出码 0。
+
+### 2. `_paste_clipboard` 会静默销毁非文本的剪贴板内容
+
+- **现象**：剪贴板里是图片（CF_DIB）/文件列表（CF_HDROP）时，旧实现只备份文本格式——
+  `EmptyClipboard()` 清掉图片后，结尾 `old is not None` 的比对永远不成立，**用户数据静默丢失**，
+  与函数自述「不破坏用户数据」的承诺直接矛盾。触发条件并不罕见：用户复制了图 + agent 输入中文
+  （或 CJK 布局下输入 ASCII）。
+- **修法**：占用剪贴板前把**所有可恢复的数据类格式**（CF_UNICODETEXT/CF_DIB/CF_HDROP/CF_TEXT/
+  CF_OEMTEXT/CF_LOCALE）快照下来，输完若「剪贴板仍是我们写的那份」就原样写回；若只剩 CF_BITMAP
+  这类备份不了的句柄格式，则**中止输入**并说明原因——宁可报错，不可销毁数据。既有竞态语义不变：
+  占用期间用户复制了别的东西 → 绝不写回。
+- **验证**：`tests/test_clipboard_race.py` 的假剪贴板升级为多格式，新增 5 条用例
+  （图片恢复 / 文件列表恢复 / 文本+图片并存 / 用户改动优先 / CF_BITMAP 中止且零写入）。
+
+### 3. 宿主 `CvisionServer`：`down` 单向闩 + 超时从入队起算 + wait timeout 无上限
+
+- **现象**：三个因素叠加——① `down` 永不复位：一次超时/崩溃后所有后续请求立即 reject、server
+  永不重启，每个 `see` 退化成 CLI 冷启动，页面每秒的剪贴板轮询变成每秒冷启动一个 Python；
+  ② 超时计时器从**入队**起算，而 server 单请求串行——排队中的请求计时已在走，一次合法的长
+  `wait_*` 就能把**健康**的 server 误杀成 fatal；③ `wait_*` 工具的 timeout 参数无上限，模型传
+  >45s（server 单请求预算）必然触发 ②。
+- **修法**：`down` 改为指数退避冷却（2s → 4s → 8s … 封顶 30s，成功应答即清零，冷却期满后的下一次
+  请求重建 server；`dispose()` 仍是永久闩）；超时计时器移到 `drain()` **发送**时刻；新增
+  `clampWaitTimeout` 把 wait timeout 在 server 路径夹到 40s（CLI 回退路径不夹——那是独立新进程，
+  预算由工具自身 timeoutMs 决定）。另修：fatal 自己的 kill 触发 exit 回调会把退避计数翻倍
+  （现在只有「它还是当前 child」才算自发崩溃）。
+- **验证**：`CvisionServer` 导出并支持注入 spawn；`tests/vision.host.test.mjs` 新增 3 条生命周期
+  用例（退避复活 / 超时从发送起算 / dispose 永不复活）+ 1 条 clamp 纯函数用例。
+
+### 4. 体检并发竞态：第二个调用方拿到假「无法运行 Python」错误
+
+- **现象**：`probeRuntime` 在 await 探针**之前**就置 `runtimeProbed=true`。并发的第二个调用方
+  （snip/剪贴板路由与工具调用可同时触发）命中「已探过且未失败」分支 → 跳过探测 → 读到
+  `runtimeStatus=null` → 抛出假的「无法运行 Python 版 cvision…未知错误」。
+- **修法**：在途探针共享（`runtimeProbeInFlight`），并发调用方等同一个结论；`ensureRuntime`
+  支持注入 runner（测试缝，不再依赖真 spawn Python 才能观察在途态）。
+- **验证**：新增并发用例（两个并发体检只跑一次探针、都不出假错误）。
+
+### 变异自证与门禁终态
+
+- 临时禁用第 3、4 项的修复点后重跑：对应用例**确实变红**（fail 2），恢复后回绿——测试不是摆设。
+- `npm run test:js` **106/106**（+5）、`python -m unittest discover -s tests` **335/335**（+6）、
+  `check:dsh` 30/30、`check:docs` 17/17、`check:deps` 9/9，全绿。
+
 ## v0.2.35
 
 **修 WGC 抓图的「红蓝通道对调」（用户肉眼先发现：「你的自主视觉，色彩通道好像错了」）：**

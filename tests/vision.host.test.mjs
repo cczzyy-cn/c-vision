@@ -9,7 +9,9 @@
  * 需要先构建（`npm run build`）——这里跑的是 DSH 真正会加载的 `lib/index.js`。
  */
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
 import test, { mock } from 'node:test'
 
 /** 让出一个宏任务：用于推进被 await 的处理器（如「截图进行中」的时序用例）。 */
@@ -19,6 +21,7 @@ const {
   apply, snipExecutor, clipboardProbe, inputRunner, operationTarget, noteCaptureTarget,
   withLockLabel, describeRuntimeProblem, PIP_HINT, ensureRuntime, waitChangedMeta, stableMeta,
   shouldProbeRuntime, RUNTIME_PROBE_RETRY_MS, resetRuntimeProbe, runtimeProbeState,
+  CvisionServer, SERVER_RESTART_BACKOFF_MS, clampWaitTimeout, WAIT_TIMEOUT_CEILING_MS,
 } = await import('../lib/index.js')
 
 /** 捕获 apply 注册的路由与工具定义。 */
@@ -1073,4 +1076,120 @@ test('抓取目标：see 与两个 wait_* 都必须调用它（wait 返回的是
     4,
     `noteCaptureTarget 应为 1 处定义 + 3 处调用（see + wait_until_changed + wait_until_stable），实际 ${occurrences} 处`,
   )
+})
+
+// ── v0.2.36：CvisionServer 生命周期与体检并发（都是「一次事故/一次并发 → 静默降级」类） ──
+
+/** 假常驻 child：stdout/stderr 是 PassThrough（可注入响应行），stdin.write 被记录，kill 异步发 exit。 */
+class FakeChild extends EventEmitter {
+  constructor() {
+    super()
+    this.stdout = new PassThrough()
+    this.stderr = new PassThrough()
+    this.stdin = { written: [], write(s) { this.written.push(s); return true }, end() {} }
+    this.killed = false
+  }
+  /** 模拟 server 回一行响应。 */
+  respond(obj) {
+    this.stdout.write(JSON.stringify(obj) + '\n')
+  }
+  kill() {
+    this.killed = true
+    setImmediate(() => this.emit('exit', null, null))
+    return true
+  }
+}
+
+test('CvisionServer：超时 down 后按退避复活重启，而不是单向闩（v0.2.36）', async () => {
+  // 回归：旧实现的 `down` 永不复位——一次超时后所有后续请求立即 reject、server 永不重启，
+  // 每个 see 退化成 CLI 冷启动，页面每秒的剪贴板轮询变成每秒冷启动一个 Python。
+  const children = []
+  const server = new CvisionServer(100, () => {
+    const child = new FakeChild()
+    children.push(child)
+    return child
+  })
+  // 第一次请求：假 child 永不响应 → 100ms 超时 → fatal → down。
+  await assert.rejects(server.request({ op: 'ping' }), /timed out/)
+  assert.equal(children.length, 1)
+  // 紧随其后：还在冷却期内 → down，且不许再 spawn（否则变成每次调用都拉一个进程）。
+  await assert.rejects(server.request({ op: 'ping' }), /down/)
+  assert.equal(children.length, 1, '冷却期内不应重新拉起 server')
+  // 冷却期（SERVER_RESTART_BACKOFF_MS = 2s）过后：下一次请求应重建 server 并正常应答。
+  await new Promise((resolve) => setTimeout(resolve, SERVER_RESTART_BACKOFF_MS + 300))
+  const pending = server.request({ op: 'ping' })
+  children[1].respond({ ok: true, kind: 'pong' })
+  const resp = await pending
+  assert.equal(resp.kind, 'pong', '复活后必须能重建 server 并拿到正常应答')
+  assert.equal(children.length, 2)
+})
+
+test('CvisionServer：请求超时从「发送」起算，排队等待不吃预算（v0.2.36）', async () => {
+  // 回归：旧实现在**入队**时就起表，而 server 单请求串行——排队中的请求计时已在走，
+  // 一次合法的长等待就能把健康的 server 误杀成 fatal（wait_* 这类阻塞 op 最容易触发）。
+  const child = new FakeChild()
+  const server = new CvisionServer(500, () => child)
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const a = server.request({ op: 'a' }) // t≈0：A 发出，无响应
+  await sleep(50)
+  const b = server.request({ op: 'b' }) // t≈50：B 入队（旧实现此刻已开始计时）
+  await sleep(300) // t≈350：A 仍在途，B 已排队 300ms
+  child.respond({ ok: true, op: 'a' })
+  await a // A 应答；B 在这一刻才被发送，新预算 500ms 从这里起算
+  await sleep(350) // t≈700：旧实现的 B 计时器（50+500=550ms 处）早已把 server 杀了
+  child.respond({ ok: true, op: 'b' })
+  const respB = await b
+  assert.equal(respB.op, 'b', '排队过的请求不应被「从入队起算」的计时器误杀')
+})
+
+test('CvisionServer：dispose 后永不复活（卸载是永久闩）', async () => {
+  const child = new FakeChild()
+  const server = new CvisionServer(100, () => child)
+  server.dispose()
+  await assert.rejects(server.request({ op: 'ping' }), /down/)
+  await new Promise((resolve) => setTimeout(resolve, SERVER_RESTART_BACKOFF_MS + 100))
+  await assert.rejects(server.request({ op: 'ping' }), /down/, '复活机制不适用于 dispose')
+})
+
+test('wait_* timeout 夹取：超过 40000 夹到 server 通道预算（v0.2.36）', () => {
+  // 回归：wait 的 op 在 Python 侧阻塞轮询，调用方传 timeout > 45s（server 单请求预算）时
+  // 宿主计时器必然先响 → fatal 杀掉健康 server。现在 server 路径一律夹到 40s。
+  assert.equal(clampWaitTimeout(120000), WAIT_TIMEOUT_CEILING_MS)
+  assert.equal(clampWaitTimeout(WAIT_TIMEOUT_CEILING_MS), WAIT_TIMEOUT_CEILING_MS)
+  assert.equal(clampWaitTimeout(5000), 5000)
+  assert.equal(clampWaitTimeout(undefined), undefined)
+  assert.equal(clampWaitTimeout(null), undefined)
+  assert.equal(clampWaitTimeout('abc'), undefined)
+  assert.equal(clampWaitTimeout(0), undefined)
+  assert.equal(clampWaitTimeout(-5), undefined)
+})
+
+test('体检并发：在途探针被共享，第二个并发调用方不会读到「无结论」的假错误（v0.2.36）', async () => {
+  // 回归：旧释现在 await 探针**之前**就置 runtimeProbed=true，并发的第二个调用方
+  // （snip/剪贴板路由与工具调用可能同时触发）命中「已探过且未失败」→ 跳过探测 →
+  // describeRuntimeProblem(null, null) 抛出假的「无法运行 Python…未知错误」。
+  resetRuntimeProbe()
+  let calls = 0
+  let release = null
+  const gate = new Promise((resolve) => { release = resolve })
+  const runner = async () => {
+    calls += 1
+    await gate
+    return { status: statusOf(), error: null }
+  }
+  const signal = new AbortController().signal
+  // 两个并发调用：第二个到达时第一个探针还在途。
+  const first = ensureRuntime({ signal }, runner)
+  const second = ensureRuntime({ signal }, runner)
+  release()
+  const results = await Promise.allSettled([first, second])
+  assert.equal(calls, 1, '探针只许跑一次——并发调用方必须共享同一个在途探针')
+  for (const result of results) {
+    assert.equal(
+      result.status,
+      'fulfilled',
+      `并发体检出现了假错误：${result.status === 'rejected' ? String(result.reason?.message) : ''}`,
+    )
+  }
+  resetRuntimeProbe()
 })

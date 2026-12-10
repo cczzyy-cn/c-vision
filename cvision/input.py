@@ -483,6 +483,93 @@ def _write_clipboard_text(win32clipboard, win32con, text: str) -> None:
         win32clipboard.CloseClipboard()
 
 
+#: 可以「快照并原样写回」的剪贴板格式（数据类格式，pywin32 的 Get/SetClipboardData 支持）。
+#: 刻意**不含** CF_BITMAP / CF_ENHMETAFILE / CF_PALETTE 这类句柄格式：GetClipboardData
+#: 只能拿到句柄（int），而 EmptyClipboard 之后剪贴板会回收那块内存，写回等于用悬空句柄
+#: ——宁可不碰（见 `_paste_clipboard` 的 unrestorable 分支）。
+_SNAPSHOT_FORMAT_NAMES = ("CF_UNICODETEXT", "CF_DIB", "CF_HDROP", "CF_TEXT", "CF_OEMTEXT", "CF_LOCALE")
+
+#: 句柄类格式：存在就意味着「有备份不了的内容」。
+_UNRESTORABLE_FORMAT_NAMES = ("CF_BITMAP", "CF_ENHMETAFILE", "CF_PALETTE")
+
+
+def _snapshot_clipboard(win32clipboard, win32con):
+    """快照当前剪贴板内容，返回 ``(snapshot, unrestorable)``。
+
+    - ``snapshot``：``(格式常量, 数据)`` 列表，数据由 GetClipboardData 取得；空列表
+      表示剪贴板本来就是空的（或只有备份不了的格式）。
+    - ``unrestorable``：True 表示存在 CF_BITMAP 这类无法安全备份的句柄格式。
+    - 剪贴板被别的进程占用（Open 不了）→ ``(None, False)``，由调用方决定怎么办。
+
+    v0.2.36：此前只快照文本——剪贴板里是图片/文件列表时会被 EmptyClipboard 清掉后
+    **永远无法恢复**（静默销毁用户数据）。现在把所有可恢复的数据类格式一并快照。
+    """
+    try:
+        win32clipboard.OpenClipboard()
+    except Exception:
+        return None, False
+    try:
+        allowed = {
+            getattr(win32con, name)
+            for name in _SNAPSHOT_FORMAT_NAMES
+            if hasattr(win32con, name)
+        }
+        unrestorable = any(
+            win32clipboard.IsClipboardFormatAvailable(getattr(win32con, name))
+            for name in _UNRESTORABLE_FORMAT_NAMES
+            if hasattr(win32con, name)
+        )
+        formats: list[int] = []
+        enum = getattr(win32clipboard, "EnumClipboardFormats", None)
+        if enum is not None:
+            fmt = 0
+            while True:
+                try:
+                    fmt = enum(fmt)
+                except Exception:
+                    break
+                if not fmt:
+                    break
+                formats.append(fmt)
+        if not formats and win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+            # 枚举 API 不可用时的兜底：只认文本（保持旧行为）。
+            formats = [win32con.CF_UNICODETEXT]
+        snapshot = []
+        for fmt in formats:
+            if fmt not in allowed:
+                continue  # 白名单外的格式（句柄类等）：不碰，unrestorable 已如实标记。
+            try:
+                snapshot.append((fmt, win32clipboard.GetClipboardData(fmt)))
+            except Exception:
+                continue  # 单个格式读不出来就跳过，宁可少恢复也不能销毁数据。
+        return snapshot, unrestorable
+    finally:
+        try:
+            win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+
+
+def _restore_clipboard_snapshot(win32clipboard, win32con, snapshot) -> None:
+    """把快照写回剪贴板（尽力而为：被占用就放弃，单个格式失败不影响其余）。"""
+    try:
+        win32clipboard.OpenClipboard()
+    except Exception:
+        return
+    try:
+        win32clipboard.EmptyClipboard()
+        for fmt, data in snapshot:
+            try:
+                win32clipboard.SetClipboardData(fmt, data)
+            except Exception:
+                pass
+    finally:
+        try:
+            win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+
+
 def _paste_clipboard(text: str) -> None:
     """用剪贴板 + Ctrl+V 输入非 ASCII 文本（pyautogui.write 打不进中文等）。
 
@@ -490,23 +577,34 @@ def _paste_clipboard(text: str) -> None:
     旧内容写回去——但如果**用户在我们占用期间复制了别的东西**，那个「恢复」会把用户刚复制的
     内容直接覆盖掉（这是本插件里唯一会破坏用户数据的路径）。所以恢复前要比对：只有当剪贴板
     **仍是我们写进去的那份**时才恢复；一旦发现被改动，就尊重用户的新内容，不动它。
+
+    v0.2.36：旧实现只备份「文本」——剪贴板里是图片（CF_DIB）或文件列表（CF_HDROP）时，
+    EmptyClipboard 会把它清掉，而结尾 `old is not None` 的比对永远不会恢复它（静默销毁
+    用户数据，与上面自述的承诺矛盾）。现在可恢复的格式一并快照；若只剩 CF_BITMAP 这类
+    备份不了的句柄格式，则**中止输入**并说明原因——宁可报错，不可销毁数据。
     """
     try:
         import win32clipboard
         import win32con
     except ImportError as e:  # pragma: no cover - 仅当未装 pywin32
         raise RuntimeError("输入非 ASCII 文本需要 pywin32（Windows）：pip install pywin32") from e
-    old = _read_clipboard_text(win32clipboard, win32con)
+    snapshot, unrestorable = _snapshot_clipboard(win32clipboard, win32con)
+    if snapshot is None:
+        # 剪贴板被占用：读不到旧内容，直接占用、不恢复（与旧实现语义一致）。
+        snapshot = []
+    elif unrestorable and not snapshot:
+        raise RuntimeError(
+            "剪贴板当前含有无法安全备份的图像/图元文件格式（如 CF_BITMAP），"
+            "为避免销毁你的数据，已中止粘贴输入；请把内容复制到他处后重试，"
+            "或用 type_text(direct=True) 逐键输入。"
+        )
     _write_clipboard_text(win32clipboard, win32con, text)
     time.sleep(0.05)
     _require_pyautogui().hotkey("ctrl", "v")
     # 只有剪贴板仍是我们写进去的 `text` 才恢复旧内容；否则说明用户在这期间复制了东西，
     # 那份新内容远比「恢复我们的旧备份」重要，必须原样留着。
-    if old is not None and _read_clipboard_text(win32clipboard, win32con) == text:
-        try:
-            _write_clipboard_text(win32clipboard, win32con, old)
-        except Exception:
-            pass
+    if snapshot and _read_clipboard_text(win32clipboard, win32con) == text:
+        _restore_clipboard_snapshot(win32clipboard, win32con, snapshot)
 
 
 def _needs_paste(text: str) -> bool:

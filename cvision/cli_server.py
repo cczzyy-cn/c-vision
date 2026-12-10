@@ -292,6 +292,15 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps({"ok": False, "error": f"bad request: {e}"}) + "\n")
             sys.stdout.flush()
             continue
+        if not isinstance(req, dict):
+            # v0.2.36：合法 JSON 但**不是对象**（`123` / `null` / `"x"` / `[1]`）同样要走
+            # 「回一行错误并继续服务」的契约。此前 `req.get("op")` 在 try 之外，任一行非对象
+            # 都会抛 AttributeError 把整个常驻进程崩掉（已实测复现）。
+            sys.stdout.write(
+                json.dumps({"ok": False, "error": f"bad request: expected an object, got {type(req).__name__}"}) + "\n"
+            )
+            sys.stdout.flush()
+            continue
         if req.get("op") == "quit":
             return 0
         try:

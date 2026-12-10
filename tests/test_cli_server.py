@@ -178,6 +178,30 @@ class TestMainJsonLineProtocol(unittest.TestCase):
         self.assertIn("bad request", responses[0]["error"])
         self.assertTrue(responses[1]["ok"], "坏请求之后服务必须还活着")
 
+    def test_valid_json_non_object_does_not_kill_the_server(self):
+        """合法 JSON 但**不是对象**（123 / null / "x" / [1]）也要走契约：回错误并继续服务。
+
+        v0.2.36 修的真实缺陷：`req.get("op")` 在 try 之外，stdin 收到任一行非对象 JSON
+        就抛 AttributeError 把整个常驻进程崩掉（已实测复现）——宿主那边表现为
+        server 意外退出、所有在途请求被 fatal 回收。
+        """
+        payload = '123\nnull\n"x"\n[1]\n{"op":"ping"}\n{"op":"quit"}\n'
+        proc = subprocess.run(
+            [sys.executable, "-m", "cvision.cli_server"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(responses), 5, "四行非对象各回一行错误 + ping 一行响应")
+        for resp in responses[:4]:
+            self.assertFalse(resp["ok"])
+            self.assertIn("bad request", resp["error"])
+        self.assertTrue(responses[4]["ok"], "非对象请求之后服务必须还活着")
+
     def test_unknown_op_roundtrip_stays_alive(self):
         responses = self._roundtrip([{"op": "nope"}, {"op": "ping"}, {"op": "quit"}])
         self.assertEqual(len(responses), 2)
