@@ -10,7 +10,7 @@ Python 版 cvision** 截屏/OCR/输入 → 写入 Harness 附件服务（`ctx.at
 
 同一个包还带一个**浏览器半边**：输入框工具栏的「截图」按钮（人工一键抓屏，或把剪贴板里的图片作为附件）。
 
-**版本**：`0.2.36` · **平台**：Windows（完整，实测）/ macOS（Phase 1，未真机验证）/ Linux（Phase 2 占位）·
+**版本**：`0.2.37` · **平台**：Windows（完整，实测）/ macOS（Phase 1，未真机验证）/ Linux（Phase 2 占位）·
 **许可**：BSD-3-Clause · 变更历史见 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 目录
@@ -213,6 +213,11 @@ GET /cvision/model-capability?provider=<id>&model=<id>
   最前，再复核；③ 仍然不行就**报错并跳过这次点击**，错误里会写明「该点现在属于谁」。
   ⚠️ 第②层会**真的移动并点击一次鼠标**（只点标题栏中央，不碰任何按钮）；第③层是刻意的——
   宁可报错，绝不静默点到压在上面的窗口上。
+- **本地/低算力模型先把图压小再喂（v0.2.37）**：视觉 token 随像素数近似线性下降，是本地侧最大的一笔延迟
+  削减（2560×1440 ≈ 1160 tok vs 1280×720 ≈ 290 tok）。三个旋钮：① `region`/`window` 只抓相关部分；
+  ② 部署环境设 `CVISION_IMAGE_MAX_SIDE=1280` 统一压上限；③ 照片/通用画面用 `format='JPEG'`（编码比 PNG
+  快 9 倍），文字密集 UI 保持 PNG 但先降分辨率。**本栈禁用 WEBP**（实测编码 250ms，比 PNG 还慢）；全屏
+  OCR 也不是「快通道」（实测 770ms），要文字用 `ocr`/`see(text=true)` 配 `region`。
 - ✅ **纯图标/没识别出文字的地方，用 `click_at(rx, ry)`（v0.2.26 起）**：你看到的截图是被 DSH **缩过**
   的（按图片 token 规则，1920×1080 的整屏截图到你眼里只剩 1708×961），所以**按图片像素估坐标一定会偏**
   ——照着自己看到的画面数像素直接用，右下角会差 200 多像素。但**比例**在缩放前后不变：`click_at(0.64, 0.46)`
@@ -315,6 +320,11 @@ focus_window("Google Chrome") → press_key("ctrl+l") → type_text("https://…
 - `CVISION_PYTHON`：Python 可执行文件，默认 `python`。
 - `CVISION_DIR`：cvision 项目根（含 `cvision/` 包）。默认 = **本插件安装目录**（包内捆绑版）；若不用包内
   副本，可指向仓库根。
+- `CVISION_DEFAULT_FORMAT`：默认图片格式，默认 `PNG`（可设 `JPEG`/`WEBP`；值非法回落 PNG）。宿主传参与
+  CLI 回退路径读的是同一个变量，口径一致（v0.2.37 起）。
+- `CVISION_JPEG_QUALITY`：有损格式（JPEG/WEBP）的编码质量，默认 `80`。
+- `CVISION_IMAGE_MAX_SIDE`：附件单边上限，默认 `8192`（Harness 附件限制本身）。本地模型算力有限时设
+  `1280`/`1600`：视觉 token 随像素数近似线性下降，是本地档最大的一笔延迟削减（见「给 AI 智能体的使用提示」）。
 
 > 插件 spawn 的所有 Python 都强制 `PYTHONUTF8=1` + `PYTHONIOENCODING=utf-8`（否则中文窗口标题在 Windows
 > 下会乱码，v0.2.2 修）。
@@ -338,7 +348,7 @@ npm run check:deps   # Python 依赖锁定自检（9 项）
 python -m unittest discover -s tests -v   # Python 纯逻辑单测（仅需 Pillow）
 ```
 
-当前规模：**JS 106 条 + Python 335 条**。
+当前规模：**JS 106 条 + Python 343 条**。
 
 ### 文档约定（自动校验）
 

@@ -70,7 +70,7 @@ def _capture_image(args: dict, geometry_out: dict | None = None):
             geometry_out.update(capturer.image_screen_frame(img, args.get("region"), window_info))
         except Exception:
             pass
-    img = encoding.fit_for_attachment(img, format=args.get("format", "PNG"))
+    img = encoding.fit_for_attachment(img)
     return img
 
 
@@ -87,13 +87,12 @@ def _capture(args: dict):
             maximize=bool(args.get("maximize")),
             region=args.get("region"),
             delay=args.get("delay") or 0,
-            format=args.get("format", "PNG"),
             geometry_out=box,
         )
         resp = {
             "ok": True,
             "kind": "capture_text",
-            "data_url": encoding.image_to_data_url(img, format=args.get("format", "PNG")),
+            "data_url": encoding.image_to_data_url(img, format=args.get("format")),
             "width": img.width,
             "height": img.height,
             "elements": elements,
@@ -109,7 +108,7 @@ def _capture(args: dict):
 
     box: dict = {}
     img = _capture_image(args, geometry_out=box)
-    data_url = encoding.image_to_data_url(img, format=args.get("format", "PNG"))
+    data_url = encoding.image_to_data_url(img, format=args.get("format"))
     resp = {
         "ok": True,
         "kind": "capture",
@@ -195,7 +194,6 @@ def _wait_changed(args: dict):
         title_substr=args.get("window"),
         maximize=bool(args.get("maximize")),
         region=args.get("region"),
-        format=args.get("format", "PNG"),
         interval_ms=args.get("interval") or 500,
         timeout_ms=args.get("timeout") or 10000,
         threshold=args.get("threshold") if args.get("threshold") is not None else 0.01,
@@ -204,7 +202,7 @@ def _wait_changed(args: dict):
     resp = {
         "ok": True,
         "kind": "wait_changed",
-        "data_url": encoding.image_to_data_url(img, format=args.get("format", "PNG")),
+        "data_url": encoding.image_to_data_url(img, format=args.get("format")),
         "width": img.width,
         "height": img.height,
         **metrics,
@@ -233,7 +231,6 @@ def _wait_stable(args: dict):
         title_substr=args.get("window"),
         maximize=bool(args.get("maximize")),
         region=args.get("region"),
-        format=args.get("format", "PNG"),
         interval_ms=args.get("interval") or 300,
         stable_samples=args.get("stable_samples") or 3,
         timeout_ms=args.get("timeout") or 15000,
@@ -243,7 +240,7 @@ def _wait_stable(args: dict):
     resp = {
         "ok": True,
         "kind": "wait_stable",
-        "data_url": encoding.image_to_data_url(img, format=args.get("format", "PNG")),
+        "data_url": encoding.image_to_data_url(img, format=args.get("format")),
         "width": img.width,
         "height": img.height,
         **metrics,

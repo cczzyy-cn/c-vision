@@ -44,6 +44,17 @@ export const inject = ['tools', 'attachments']
 const MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const
 type MediaType = (typeof MEDIA_TYPES)[number]
 
+/**
+ * 默认图片格式（v0.2.37）：`CVISION_DEFAULT_FORMAT`，值非法回落 PNG。
+ *
+ * 与 Python 侧 `encoding.default_format()` 读同一个环境变量——宿主传参与 CLI 回退路径
+ * 口径一致。本地/低算力模型想压视觉 token，除了让模型传 region，还可以直接把这里设成
+ * JPEG 并配合 `CVISION_IMAGE_MAX_SIDE` 降分辨率（见 README「配置」）。
+ */
+const DEFAULT_IMAGE_FORMAT = ['PNG', 'JPEG', 'WEBP'].includes((process.env.CVISION_DEFAULT_FORMAT ?? '').toUpperCase())
+  ? (process.env.CVISION_DEFAULT_FORMAT as string).toUpperCase()
+  : 'PNG'
+
 type Json = Record<string, unknown>
 type Row = Record<string, JsonValue>
 
@@ -1422,7 +1433,7 @@ export function apply(ctx: Context): void {
 
   /** 把 see/ocr 的公共参数拼成 cli_capture 的参数表（两条分支共用，避免漂移）。 */
   function buildCaptureCli(args: Json): string[] {
-    const cli = ['--format', String(args.format ?? 'PNG')]
+    const cli = ['--format', String(args.format ?? DEFAULT_IMAGE_FORMAT)]
     if (args.handle != null) cli.push('--handle', String(args.handle))
     if (args.window) cli.push('--window', String(args.window))
     if (args.maximize) cli.push('--maximize')
@@ -1631,7 +1642,7 @@ export function apply(ctx: Context): void {
         },
         region: { type: 'string', description: '裁剪区域 x,y,w,h（像素，相对截图），只抓窗口内一小块，省 token' },
         delay: { type: 'number', description: '抓取前等待毫秒（给需要渲染的内容），可选' },
-        format: { type: 'string', description: 'PNG/JPEG/WEBP，默认 PNG' },
+        format: { type: 'string', description: 'PNG/JPEG/WEBP；缺省跟随 CVISION_DEFAULT_FORMAT（默认 PNG）' },
         ocr: { type: 'boolean', description: '可选：同一截图额外做 OCR 并返回 text/lines/words' },
         text: {
           type: 'boolean',
@@ -1689,7 +1700,7 @@ export function apply(ctx: Context): void {
       timeoutMs: 90000,
       async execute(args, exec) {
         assertCvisionPresent()
-        const req: Json = { format: (args.format ?? 'PNG').toUpperCase() }
+        const req: Json = { format: (args.format ?? DEFAULT_IMAGE_FORMAT).toUpperCase() }
         if (args.handle != null) req.handle = args.handle
         if (args.window) req.window = String(args.window)
         if (args.maximize) req.maximize = true
@@ -1750,7 +1761,7 @@ export function apply(ctx: Context): void {
         interval: { type: 'number', description: '采样间隔毫秒，默认 500' },
         timeout: { type: 'number', description: '总超时毫秒，默认 10000（到这里即使没变也返回当前画面）；超过 40000 会被夹到 40000（常驻通道单请求预算）' },
         threshold: { type: 'number', description: '变化像素占比阈值，默认 0.01（1%）；调低更灵敏但更容易被闪烁误触发' },
-        format: { type: 'string', description: 'PNG/JPEG/WEBP，默认 PNG' },
+        format: { type: 'string', description: 'PNG/JPEG/WEBP；缺省跟随 CVISION_DEFAULT_FORMAT（默认 PNG）' },
       },
       output: {
         schema: {
@@ -1793,7 +1804,7 @@ export function apply(ctx: Context): void {
       timeoutMs: 60000,
       async execute(args, exec) {
         assertCvisionPresent()
-        const req: Json = { format: (args.format ?? 'PNG').toUpperCase() }
+        const req: Json = { format: (args.format ?? DEFAULT_IMAGE_FORMAT).toUpperCase() }
         if (args.handle != null) req.handle = args.handle
         if (args.window) req.window = String(args.window)
         if (args.maximize) req.maximize = true
@@ -1833,7 +1844,7 @@ export function apply(ctx: Context): void {
         stable_samples: { type: 'integer', description: '连续多少次「没变」才算稳定，默认 3（约 0.9 秒安静期）' },
         timeout: { type: 'number', description: '总超时毫秒，默认 15000；到这里仍不稳定就返回 stable=false 与当前画面；超过 40000 会被夹到 40000（常驻通道单请求预算）' },
         threshold: { type: 'number', description: '变化像素占比阈值，默认 0.01（1%）' },
-        format: { type: 'string', description: 'PNG/JPEG/WEBP，默认 PNG' },
+        format: { type: 'string', description: 'PNG/JPEG/WEBP；缺省跟随 CVISION_DEFAULT_FORMAT（默认 PNG）' },
       },
       output: {
         schema: {
@@ -1869,7 +1880,7 @@ export function apply(ctx: Context): void {
       timeoutMs: 60000,
       async execute(args, exec) {
         assertCvisionPresent()
-        const req: Json = { format: (args.format ?? 'PNG').toUpperCase() }
+        const req: Json = { format: (args.format ?? DEFAULT_IMAGE_FORMAT).toUpperCase() }
         if (args.handle != null) req.handle = args.handle
         if (args.window) req.window = String(args.window)
         if (args.maximize) req.maximize = true

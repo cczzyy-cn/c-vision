@@ -84,7 +84,6 @@ def capture_with_text(
     maximize: bool = False,
     region: str | None = None,
     delay: float = 0,
-    format: str = "PNG",
     geometry_out: dict | None = None,
 ) -> tuple[object, list[dict]]:
     """抓一张图，并附带**可直接点击**的可点击元素列表。
@@ -146,7 +145,7 @@ def capture_with_text(
     # 无关，必须原样保留；而 `box`/`center` 是**图片坐标**，缩了图就得同比例换算——否则模型
     # 拿 box 去对应图上的位置会错位。
     before_w, before_h = img.width, img.height
-    img = encoding.fit_for_attachment(img, format=format)
+    img = encoding.fit_for_attachment(img)
     if img.width != before_w or img.height != before_h:
         scale_x = img.width / float(before_w or 1)
         scale_y = img.height / float(before_h or 1)
@@ -209,7 +208,6 @@ def wait_until_changed(
     title_substr: str | None = None,
     maximize: bool = False,
     region: str | None = None,
-    format: str = "PNG",
     interval_ms: float = 500,
     timeout_ms: float = 10000,
     threshold: float = 0.01,
@@ -262,7 +260,7 @@ def wait_until_changed(
             if geometry_out is not None:
                 # 同理：几何也要在缩放**之前**用原始帧算。
                 _fill_geometry(geometry_out, current, region, handle, title_substr)
-            full = encoding.fit_for_attachment(diff_mod.highlight_boxes(current, boxes), format=format)
+            full = encoding.fit_for_attachment(diff_mod.highlight_boxes(current, boxes))
             return full, {
                 "changed": True,
                 "samples": samples,
@@ -276,7 +274,7 @@ def wait_until_changed(
 
     if geometry_out is not None:
         _fill_geometry(geometry_out, baseline, region, handle, title_substr)
-    full = encoding.fit_for_attachment(baseline, format=format)
+    full = encoding.fit_for_attachment(baseline)
     return full, {
         "changed": False,
         "samples": samples,
@@ -339,7 +337,6 @@ def wait_until_stable(
     title_substr: str | None = None,
     maximize: bool = False,
     region: str | None = None,
-    format: str = "PNG",
     interval_ms: float = 300,
     stable_samples: int = 3,
     timeout_ms: float = 15000,
@@ -378,4 +375,4 @@ def wait_until_stable(
     )
     if geometry_out is not None:
         _fill_geometry(geometry_out, frame, region, handle, title_substr)
-    return encoding.fit_for_attachment(frame, format=format), metrics
+    return encoding.fit_for_attachment(frame), metrics

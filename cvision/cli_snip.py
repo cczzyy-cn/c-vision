@@ -26,7 +26,7 @@ from cvision import encoding, snip
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="系统级区域截图：拉起系统截图 UI 并取回框选结果")
     parser.add_argument("--timeout", type=float, default=60.0, help="等待用户框选的最长秒数")
-    parser.add_argument("--format", default="PNG", help="PNG/JPEG/WEBP，默认 PNG（与 see 工具一致）")
+    parser.add_argument("--format", default=None, help="PNG/JPEG/WEBP；缺省跟随 CVISION_DEFAULT_FORMAT（默认 PNG）")
     args = parser.parse_args(argv)
 
     def emit(payload: dict) -> None:
@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
         emit({"ok": False, "reason": "cancelled"})
         return 2
 
-    image = encoding.fit_for_attachment(image, format=args.format)
+    image = encoding.fit_for_attachment(image)
     emit({"ok": True, "data_url": encoding.image_to_data_url(image, format=args.format)})
     return 0
 

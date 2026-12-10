@@ -59,7 +59,6 @@ def _capture_with_text(args) -> int:
         maximize=args.maximize,
         region=args.region,
         delay=args.delay,
-        format=args.format,
         geometry_out=box,
     )
     payload = {
@@ -92,7 +91,6 @@ def _wait_changed(args) -> int:
         title_substr=args.window,
         maximize=args.maximize,
         region=args.region,
-        format=args.format,
         interval_ms=args.interval or 500,
         timeout_ms=args.timeout,
         threshold=args.threshold,
@@ -127,7 +125,6 @@ def _wait_stable(args) -> int:
         title_substr=args.window,
         maximize=args.maximize,
         region=args.region,
-        format=args.format,
         interval_ms=args.interval if args.interval else 300,
         stable_samples=args.stable_samples,
         timeout_ms=args.timeout,
@@ -177,7 +174,7 @@ def _run(argv: list[str] | None = None) -> int:
     parser.add_argument("--maximize", action="store_true", help="先最大化目标窗口再截")
     parser.add_argument("--region", default=None, help="裁剪区域 x,y,w,h（像素，相对截图）")
     parser.add_argument("--delay", type=float, default=0, help="抓取前等待毫秒")
-    parser.add_argument("--format", default="PNG", help="PNG/JPEG/WEBP，默认 PNG（与插件 see 工具一致）")
+    parser.add_argument("--format", default=None, help="PNG/JPEG/WEBP；缺省跟随 CVISION_DEFAULT_FORMAT（默认 PNG，与插件 see 工具一致）")
     parser.add_argument("--json", action="store_true",
                         help="非 text 截图也输出 JSON（含 handle 与 image_screen_box），而不是裸 data URL")
     args = parser.parse_args(argv)
@@ -252,7 +249,7 @@ def _run(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001 - 拿不到矩形不该让整次截图失败（元素/图片仍然有效）
             box = {}
 
-    img = encoding.fit_for_attachment(img, format=args.format)
+    img = encoding.fit_for_attachment(img)
 
     if args.json:
         # 与 `cli_server` 的非 text 抓取**同形状**（并附带 handle/title）：宿主靠它记住
