@@ -18,7 +18,7 @@ import test, { mock } from 'node:test'
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 const {
-  apply, snipExecutor, clipboardProbe, inputRunner, operationTarget, noteCaptureTarget,
+  apply, snipExecutor, clipboardProbe, inputRunner, videoRunner, operationTarget, noteCaptureTarget,
   withLockLabel, describeRuntimeProblem, PIP_HINT, ensureRuntime, waitChangedMeta, stableMeta,
   shouldProbeRuntime, RUNTIME_PROBE_RETRY_MS, resetRuntimeProbe, runtimeProbeState,
   CvisionServer, SERVER_RESTART_BACKOFF_MS, clampWaitTimeout, WAIT_TIMEOUT_CEILING_MS,
@@ -28,6 +28,7 @@ const {
 function mountHost(resolveModelInfo = async () => ({ inputModalities: ['text'] })) {
   const routes = []
   const definitions = []
+  const savedImages = []
   const webServer = { register: (route) => { routes.push(route); return () => {} } }
   const hostScope = {
     effect: (factory) => {
@@ -41,6 +42,12 @@ function mountHost(resolveModelInfo = async () => ({ inputModalities: ['text'] }
       factory()
     },
     tools: { register: (definition) => { definitions.push(definition) } },
+    attachments: {
+      saveImage: async (input) => {
+        savedImages.push(input)
+        return { attachmentId: `test-${savedImages.length}`, name: input.name, bytes: input.data.length }
+      },
+    },
     inject: (deps, callback) => {
       // 两条路由的依赖都从同一个 webServer 作用域来：能力路由要 webServer+llm，截图路由只要 webServer。
       if (deps.includes('webServer')) callback(hostScope)
@@ -50,6 +57,7 @@ function mountHost(resolveModelInfo = async () => ({ inputModalities: ['text'] }
   return {
     routes,
     definitions,
+    savedImages,
     tool: (name) => definitions.find((definition) => definition.name === name),
     tools: definitions.length,
     route: (path) => routes.find((entry) => entry.path === path),
@@ -1192,4 +1200,82 @@ test('体检并发：在途探针被共享，第二个并发调用方不会读�
     )
   }
   resetRuntimeProbe()
+})
+
+// ── watch（视频抽帧）：videoRunner 注入缝 + attachments 桩 ─────────────────────────────
+const DUMMY_JPEG = 'data:image/jpeg;base64,' + Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64')
+
+test('watch 工具注册：参数与输出契约', () => {
+  const host = mountHost()
+  const tool = host.tool('watch')
+  assert.ok(tool, 'watch 必须注册')
+  assert.ok(tool.parameters.properties.path)
+  assert.equal(tool.output.schema.properties.frame_count.type, 'integer')
+})
+
+test('watch execute：帧序列 → saveImage → ImageBlock 序列 + meta 文本', async () => {
+  const host = mountHost()
+  const tool = host.tool('watch')
+  const original = videoRunner.run
+  let captured = null
+  videoRunner.run = async (args) => {
+    captured = args
+    return JSON.stringify({
+      ok: true,
+      meta: {
+        duration: 2.735, width: 1920, height: 1440, fps: 30, sampled_fps: 2, codec: 'hevc',
+        audio_note: '音轨不携带', rotation_note: '源无旋转标记',
+      },
+      frames: [DUMMY_JPEG, DUMMY_JPEG],
+    })
+  }
+  try {
+    const value = await tool.execute({ path: 'D:\\clip.mp4', fps: 3 }, { signal: new AbortController().signal })
+    assert.deepEqual(captured.slice(0, 2), ['--path', 'D:\\clip.mp4'])
+    assert.ok(captured.includes('3'), 'fps 覆盖要透传给 CLI')
+    assert.equal(value.frame_count, 2)
+    assert.equal(value.resolution, '1920×1440')
+    assert.equal(host.savedImages.length, 2, '每帧都要落附件存储')
+    assert.equal(host.savedImages[0].name, 'vision-frame.jpg')
+    const blocks = tool.output.render({ path: 'D:\\clip.mp4' }, value)
+    assert.equal(blocks.filter((b) => b.type === 'image').length, 2)
+    const meta = blocks.find((b) => b.type === 'text').text
+    assert.match(meta, /时长 2\.7\d/)
+    assert.match(meta, /1920×1440/)
+    assert.match(meta, /音轨不携带/)
+  } finally {
+    videoRunner.run = original
+  }
+})
+
+test('watch execute：结构化错误原样抛出（ffmpeg 缺失等）', async () => {
+  const host = mountHost()
+  const tool = host.tool('watch')
+  const original = videoRunner.run
+  videoRunner.run = async () => JSON.stringify({ ok: false, error: '未找到 ffmpeg/ffprobe' })
+  try {
+    await assert.rejects(
+      () => tool.execute({ path: 'x.mp4' }, { signal: new AbortController().signal }),
+      /未找到 ffmpeg\/ffprobe/,
+    )
+  } finally {
+    videoRunner.run = original
+  }
+})
+
+test('watch execute：缺 path 直接报错，不碰 ffmpeg', async () => {
+  const host = mountHost()
+  const tool = host.tool('watch')
+  const original = videoRunner.run
+  videoRunner.run = async () => {
+    throw new Error('不该被调用')
+  }
+  try {
+    await assert.rejects(
+      () => tool.execute({}, { signal: new AbortController().signal }),
+      /watch 需要视频文件路径/,
+    )
+  } finally {
+    videoRunner.run = original
+  }
 })

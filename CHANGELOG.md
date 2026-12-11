@@ -10,6 +10,23 @@
 > - `v0.1.0` ~ `v0.1.9` 的说明只在 [GitHub Releases](https://github.com/cczzyy-cn/c-vision/releases) 里
 >   （那时还没有本文件）。
 
+## v0.2.40
+
+**新增 `watch` 工具：视频文件抽帧 → ImageBlock 序列（当前 DSH 下插件能给模型的最强视频表达）+ 原生视频块设计备忘。**
+
+- **两端调查结论**：DSH 宿主无视频内容块（`ContentBlockMap` 只有 text/image/file 等、适配器 serialize
+  对非 text/image 块硬闸 unsupported、attachments 无 saveVideo，宿主 README 明说音视频是 future）→
+  原生视频块在插件层不可行；basalt 模型侧实测支持原生视频（`video_url` 契约、2fps 采样、4~768 帧、
+  12288 token 预算、不读音频、不读旋转元数据）。
+- **`watch(path, fps?, max_frames?, max_side?)`**：`cvision/video.py`（ffprobe 元数据 + ffmpeg 抽帧，
+  旋转自动转正——basalt 原生路线不读旋转、竖屏会横着进模型，帧序列反而修了这个坑）→
+  `cvision/cli_video.py` JSON 契约 → 宿主逐帧 `saveImage` → ImageBlock 序列 + meta 文本。
+  采样口径对齐 basalt（2fps、≤16 帧、长边 ≤768）；ffmpeg/ffprobe 缺失回可操作错误（winget 命令）。
+  测试缝 `videoRunner`（同 `inputRunner` 套路）；Python 测试全打桩（CI 无 ffmpeg 也跑），真 ffmpeg 冒烟 skipIf 门控。
+- **设计备忘** `docs/analysis/video-native-design.md`：原生视频块需要的宿主侧改造清单（video 内容块 +
+  适配器 wire + saveVideo + compaction/UI）与未决问题；插件单方面塞自定义块会撞 serialize 硬闸，纯浪费。
+- **验证**：门禁 30/17/9、JS 110/110、Python 356/356 全绿。
+
 ## v0.2.39
 
 **部署决策 B：`CVISION_IMAGE_MAX_SIDE=1280`（User 环境变量，重启 DSH 后生效）+ 配套约定与实测附录进文档。**

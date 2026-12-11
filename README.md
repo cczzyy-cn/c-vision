@@ -10,7 +10,7 @@ Python 版 cvision** 截屏/OCR/输入 → 写入 Harness 附件服务（`ctx.at
 
 同一个包还带一个**浏览器半边**：输入框工具栏的「截图」按钮（人工一键抓屏，或把剪贴板里的图片作为附件）。
 
-**版本**：`0.2.39` · **平台**：Windows（完整，实测）/ macOS（Phase 1，未真机验证）/ Linux（Phase 2 占位）·
+**版本**：`0.2.40` · **平台**：Windows（完整，实测）/ macOS（Phase 1，未真机验证）/ Linux（Phase 2 占位）·
 **许可**：BSD-3-Clause · 变更历史见 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 目录
@@ -82,6 +82,7 @@ python -m pip install -r <插件安装目录>\requirements.txt
 | `wait_for_window(title?, timeout?)` | 轮询等某个窗口出现（默认 500ms/次，10s 超时）。标题匹配与 `see(window=…)` **同一套语义**：**精确标题优先**、其次子串（v0.2.34 修：此前是「枚举顺序里第一个含子串的」，等「运行」会等到标题含「以非管理员身份运行」的窗口） |
 | `wait_until_stable(window?, handle?, region?, interval?, stable_samples?, timeout?, threshold?, format?)` | 轮询截图，**直到画面连续若干次不再变化**才返回（等加载完成/等动画结束）。返回 `stable`/`diff_ratio`/`max_diff_ratio`/`stable_for`/`width`/`height`；与上一个的区别是「等**变完**」而非「等开始变」（v0.2.29 起）；timeout 超过 40000 会被夹到 40000——常驻通道单请求预算 45s（v0.2.36 起） |
 | `wait_until_changed(window?, handle?, region?, interval?, timeout?, threshold?, format?)` | 轮询截图，**直到画面真的变了**才把那一帧返回（等进度条/等弹窗）。返回 `changed`/`diff_ratio`/`diff_bbox`/`diff_boxes`/`width`/`height`（未变化时没有 `diff_bbox`）；**返回的图里变化区域已用红框标出**，`diff_boxes` 是**分开的**变化区域（v0.2.30 起）；默认阈值 0.01；timeout 超过 40000 会被夹到 40000（v0.2.36 起） |
+| `watch(path, fps?, max_frames?, max_side?)` | **视频文件**抽帧 → ImageBlock 序列 + meta（时长/分辨率/源帧率/采样帧率/帧数/codec/音轨与旋转声明）。默认 2fps 均匀采样（与 basalt 原生视频采样同口径）、帧数 ≤16、帧长边 ≤768（控 token）；ffmpeg 读旋转标记自动转正（basalt 原生视频路线不读旋转，竖屏会横着进模型——帧序列反而修了这个坑）；音轨不携带。依赖外部 ffmpeg/ffprobe（非 pip 包），缺失回可操作错误（`winget install ffmpeg`）。**屏幕上的播放内容不用它**——那是 see/wait_until_changed 的领域（v0.2.40） |
 
 ### 点击定位：`see(text=true)`
 
@@ -368,7 +369,7 @@ npm run check:deps   # Python 依赖锁定自检（9 项）
 python -m unittest discover -s tests -v   # Python 纯逻辑单测（仅需 Pillow）
 ```
 
-当前规模：**JS 106 条 + Python 343 条**。
+当前规模：**JS 110 条 + Python 356 条**。
 
 ### 文档约定（自动校验）
 
@@ -490,6 +491,7 @@ vision/                      # 仓库根 = 插件本体
     diff.py              #   帧间差异度量 + 变化区域聚类 + 高亮画框，供两个 wait_until_* 共用
     diagnose.py          #   窗口跟踪诊断（默认关闭、零开销）：定位「抓图是否挪动了窗口」
     encoding.py          #   PIL -> data URL；crop_region；fit_for_attachment（附件缩图）
+    video.py             #   视频抽帧（ffprobe 元数据 + ffmpeg；旋转自动转正；watch 工具的 Python 半边）
     screen.py            #   显示器/DPI 布局（Windows/macOS；Linux 回退 PIL 单屏）
     status.py            #   运行环境探针（平台后端/OCR/依赖/能力清单）
     ocr.py               #   OCR（Windows.Media.Ocr 优先 / pytesseract 回退）
@@ -497,7 +499,7 @@ vision/                      # 仓库根 = 插件本体
     input_lock.py        #   跨进程输入互斥（Windows 命名互斥体 / POSIX flock；锁边界与纪律、抓图侧惰性守卫、超时/降级如实上报）
     snip.py              #   系统级区域截图（人工通道）：拉起系统截图 UI、识别取消、取回框选结果
     clipboard.py         #   剪贴板图片读取 + 「是否变了」判定（Windows/macOS；Linux Phase 2）
-    cli_capture.py cli_ocr.py cli_input.py cli_snip.py cli_clipboard.py cli_server.py
+    cli_capture.py cli_ocr.py cli_input.py cli_snip.py cli_clipboard.py cli_server.py cli_video.py
   tests/
     test_detect.py test_encoding.py test_ocr_words.py test_pick_window.py test_screen.py test_status.py
     test_input.py         #   置前语义（假 win32：最大化绝不被降级）+ 能力清单按平台
@@ -519,6 +521,7 @@ vision/                      # 仓库根 = 插件本体
     test_snip.py          #   系统截图 CLI 的 JSON 契约
     test_snip_windows.py  #   取消识别（假时钟/覆盖层/剪贴板：取消立即返回、晚到图片不算本次）
     test_clipboard.py     #   剪贴板模块与 CLI 契约（平台分支 / empty / unsupported / error）
+    test_video.py        #   视频抽帧（frame_plan 算术 / probe+extract 打桩 / CLI 契约 / 真 ffmpeg 冒烟 skipIf）
     vision.client.test.mjs #  客户端半边单测（门控/截图与回退/剪贴板监视与长按/失败可见）
     vision.host.test.mjs   #  宿主四条路由单测（能力判定 + 系统截图 + 剪贴板状态/取图）
   README.md  CHANGELOG.md
